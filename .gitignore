@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+IVR-venv/
+ivr-venv/
+venv/
+__pycache__/
+*.pyc
+._*
+.DS_Store
+*.bak.*

@@ -1,4 +1,7 @@
 """ChakoraHub IVR service: configuration, Oracle access, schemas, auth, and DAO."""
+import asyncio
+import base64
+import binascii
 import contextlib
 import hmac
 import json
@@ -8,7 +11,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 import re
 import oracledb
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 try:
@@ -779,7 +782,149 @@ def test_menu():
             detail="Unable to read IVR menu configuration"
         )
 
+# ==========================================================
+# EXOTEL BIDIRECTIONAL MEDIA — CONTROLLED AUDIO ECHO TEST
+# ==========================================================
+
+_media_slots = asyncio.Semaphore(5)
+_MEDIA_CHUNK_BYTES = 3200  # 200 ms at 8 kHz, mono, signed 16-bit PCM
+_MEDIA_MAX_MESSAGE = 65536
+
+
+async def _receive_media_event(ws: WebSocket, timeout: float) -> dict:
+    raw = await asyncio.wait_for(ws.receive_text(), timeout=timeout)
+    if len(raw) > _MEDIA_MAX_MESSAGE:
+        raise ValueError("Media message too large")
+    event = json.loads(raw)
+    if not isinstance(event, dict):
+        raise ValueError("Expected JSON object")
+    return event
+
+
+@app.websocket("/exotel/media")
+async def exotel_media(ws: WebSocket):
+    """Echo PCM audio; no recording, database writes or SIP calls."""
+    expected = os.getenv("IVR_MEDIA_TOKEN", "").strip()
+    if not expected:
+        await ws.close(code=1008)
+        return
+
+    # Support both the existing query-forwarding proxy and a proxy
+    # that authenticates Exotel and forwards an internal header.
+    supplied = ws.headers.get("X-IVR-Media-Token", "") or ws.query_params.get("token", "")
+    if supplied and not _eq(supplied, expected):
+        await ws.close(code=1008)
+        return
+    authenticated = bool(supplied)
+
+    if _media_slots.locked():
+        await ws.close(code=1013)
+        return
+    await _media_slots.acquire()
+    accepted = False
+    close_code = 1000
+    stream_sid = None
+    packets = 0
+    sent = 0
+    pending = bytearray()
+    loop = asyncio.get_running_loop()
+    start_deadline = loop.time() + 10
+    session_deadline = loop.time() + 3600
+
+    try:
+        await ws.accept()
+        accepted = True
+        # Do not process any audio until a valid start event arrives.
+        while stream_sid is None:
+            remaining = start_deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            event = await _receive_media_event(ws, remaining)
+            kind = event.get("event")
+            if kind == "connected":
+                continue
+            if kind != "start":
+                close_code = 1008
+                return
+            start = event.get("start")
+            if not isinstance(start, dict):
+                raise ValueError("Invalid start event")
+            if not authenticated:
+                custom = start.get("custom_parameters") or {}
+                token = custom.get("token", "") if isinstance(custom, dict) else ""
+                if not isinstance(token, str) or not _eq(token, expected):
+                    close_code = 1008
+                    return
+            candidate = event.get("stream_sid") or start.get("stream_sid")
+            fmt = start.get("media_format") or {}
+            if not isinstance(candidate, str) or not candidate or len(candidate) > 256:
+                raise ValueError("Invalid stream identifier")
+            if not isinstance(fmt, dict) or str(fmt.get("sample_rate", 8000)) != "8000":
+                close_code = 1003
+                return
+            stream_sid = candidate
+            log.info("IVR echo stream started (8 kHz)")
+
+        while True:
+            remaining = session_deadline - loop.time()
+            if remaining <= 0:
+                break
+            event = await _receive_media_event(ws, min(60, remaining))
+            kind = event.get("event")
+            if event.get("stream_sid") not in (None, stream_sid):
+                close_code = 1008
+                break
+            if kind == "stop":
+                break
+            if kind in ("dtmf", "mark", "clear"):
+                continue
+            if kind != "media":
+                continue
+            media = event.get("media")
+            if not isinstance(media, dict) or not isinstance(media.get("payload"), str):
+                raise ValueError("Invalid media event")
+            audio = base64.b64decode(media["payload"], validate=True)
+            if len(audio) % 2:
+                raise ValueError("Incomplete PCM sample")
+            if not audio:
+                continue
+            packets += 1
+            pending.extend(audio)
+            while len(pending) >= _MEDIA_CHUNK_BYTES:
+                chunk = bytes(pending[:_MEDIA_CHUNK_BYTES])
+                del pending[:_MEDIA_CHUNK_BYTES]
+                await asyncio.wait_for(ws.send_json({
+                    "event": "media",
+                    "stream_sid": stream_sid,
+                    "media": {"payload": base64.b64encode(chunk).decode("ascii")},
+                }), timeout=10)
+                sent += 1
+            if packets == 1 or packets % 100 == 0:
+                log.info("IVR echo packets received=%s chunks sent=%s", packets, sent)
+
+    except WebSocketDisconnect:
+        pass
+    except asyncio.TimeoutError:
+        close_code = 1008 if stream_sid is None else 1000
+        log.info("IVR echo stream timed out")
+    except (ValueError, TypeError, KeyError, binascii.Error):
+        close_code = 1007
+        log.warning("Invalid IVR media message")
+    except Exception as exc:
+        close_code = 1011
+        log.warning("IVR media error: %s", type(exc).__name__)
+    finally:
+        try:
+            if accepted:
+                await ws.close(code=close_code)
+        except Exception:
+            pass
+        finally:
+            _media_slots.release()
+        log.info("IVR echo closed: received=%s sent=%s", packets, sent)
+
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("IVR_service:app", host="0.0.0.0", port=settings.port)
+    uvicorn.run("ivr_service:app", host="0.0.0.0", port=settings.port)

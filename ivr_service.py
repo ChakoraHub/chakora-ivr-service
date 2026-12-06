@@ -7,6 +7,9 @@ import hmac
 import json
 import logging
 import os
+import uuid
+import httpx
+import websockets
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 import re
@@ -865,6 +868,10 @@ async def exotel_media(ws: WebSocket):
             stream_sid = candidate
             log.info("IVR echo stream started (8 kHz)")
 
+        if os.getenv("IVR_MEDIA_MODE", "echo").lower() == "bridge":
+            await bridge_to_asterisk(ws, stream_sid)
+            return
+
         while True:
             remaining = session_deadline - loop.time()
             if remaining <= 0:
@@ -922,6 +929,437 @@ async def exotel_media(ws: WebSocket):
         finally:
             _media_slots.release()
         log.info("IVR echo closed: received=%s sent=%s", packets, sent)
+
+
+# ==========================================================
+# EXOTEL - ASTERISK - GRANDSTREAM AUDIO BRIDGE
+# ==========================================================
+
+_asterisk_lock = asyncio.Lock()
+
+
+async def bridge_to_asterisk(ws: WebSocket, stream_sid: str):
+
+    if _asterisk_lock.locked():
+        log.warning("Beetel extension is busy")
+        return
+
+    async with _asterisk_lock:
+
+        ari_url = os.getenv(
+            "ASTERISK_ARI_URL",
+            "http://127.0.0.1:8088/ari"
+        ).rstrip("/")
+
+        username = os.getenv("ASTERISK_ARI_USERNAME", "")
+        password = os.getenv("ASTERISK_ARI_PASSWORD", "")
+
+        endpoint = os.getenv(
+            "ASTERISK_ENDPOINT", "PJSIP/101"
+        )
+
+        ring_timeout = int(
+            os.getenv("ASTERISK_RING_TIMEOUT", "30")
+        )
+
+        if not username or not password:
+            raise ValueError("Missing ARI credentials")
+
+        call_id = uuid.uuid4().hex
+
+        stasis_app = (
+            os.getenv("ASTERISK_STASIS_APP", "chakora-ivr")
+            + "-" + call_id
+        )
+
+        phone_id = "phone-" + call_id
+        media_id = "media-" + call_id
+        bridge_id = "bridge-" + call_id
+
+        ws_base = ari_url.replace(
+            "http://", "ws://", 1
+        ).replace("https://", "wss://", 1)
+
+        auth_value = base64.b64encode(
+            f"{username}:{password}".encode()
+        ).decode()
+
+        headers = {
+            "Authorization": f"Basic {auth_value}"
+        }
+
+        answered = asyncio.Event()
+        media_ready = asyncio.Event()
+        stopped = asyncio.Event()
+        flow_ready = asyncio.Event()
+        flow_ready.set()
+
+        media_socket = None
+        tasks = []
+
+        async with httpx.AsyncClient(
+            base_url=ari_url + "/",
+            auth=(username, password),
+            timeout=10,
+            trust_env=False
+        ) as client:
+
+            async def ari(method, path, **params):
+
+                response = await client.request(
+                    method,
+                    path.lstrip("/"),
+                    params=params
+                )
+
+                if response.is_error:
+                    log.warning(
+                        "ARI %s %s failed: HTTP %s",
+                        method,
+                        path,
+                        response.status_code
+                    )
+
+                response.raise_for_status()
+
+                if response.content:
+                    return response.json()
+
+                return {}
+
+            async def watch_ari(events):
+
+                try:
+                    async for raw in events:
+
+                        event = json.loads(raw)
+                        kind = event.get("type")
+                        channel = event.get("channel") or {}
+                        channel_id = channel.get("id")
+
+                        if kind == "StasisStart":
+
+                            if channel_id == phone_id:
+                                if channel.get("state") == "Up":
+                                    answered.set()
+
+                            elif channel_id == media_id:
+                                media_ready.set()
+
+                        elif kind == "ChannelStateChange":
+
+                            if (
+                                channel_id == phone_id
+                                and channel.get("state") == "Up"
+                            ):
+                                answered.set()
+
+                        elif kind in (
+                            "StasisEnd",
+                            "ChannelDestroyed"
+                        ):
+                            if channel_id in (phone_id, media_id):
+                                stopped.set()
+                                return
+
+                finally:
+                    stopped.set()
+
+            async def exotel_to_asterisk():
+
+                pending = bytearray()
+
+                try:
+                    while not stopped.is_set():
+
+                        event = await _receive_media_event(
+                            ws, 60
+                        )
+
+                        if event.get("stream_sid") not in (
+                            None, stream_sid
+                        ):
+                            return
+
+                        kind = event.get("event")
+
+                        if kind == "stop":
+                            return
+
+                        if kind != "media":
+                            continue
+
+                        if (
+                            media_socket is None
+                            or not media_ready.is_set()
+                        ):
+                            continue
+
+                        payload = event.get(
+                            "media", {}
+                        ).get("payload")
+
+                        if not isinstance(payload, str):
+                            continue
+
+                        audio = base64.b64decode(
+                            payload, validate=True
+                        )
+
+                        if len(audio) % 2:
+                            raise ValueError(
+                                "Incomplete PCM sample"
+                            )
+
+                        pending.extend(audio)
+
+                        while len(pending) >= 320:
+
+                            chunk = bytes(pending[:320])
+                            del pending[:320]
+
+                            await asyncio.wait_for(
+                                flow_ready.wait(), 5
+                            )
+
+                            await asyncio.wait_for(
+                                media_socket.send(chunk), 5
+                            )
+
+                finally:
+                    stopped.set()
+
+            async def asterisk_to_exotel():
+
+                pending = bytearray()
+
+                try:
+                    async for frame in media_socket:
+
+                        if isinstance(frame, str):
+
+                            control = json.loads(frame)
+                            event = control.get("event")
+
+                            if event == "MEDIA_XOFF":
+                                flow_ready.clear()
+
+                            elif event == "MEDIA_XON":
+                                flow_ready.set()
+
+                            continue
+
+                        pending.extend(frame)
+
+                        while len(pending) >= _MEDIA_CHUNK_BYTES:
+
+                            chunk = bytes(
+                                pending[:_MEDIA_CHUNK_BYTES]
+                            )
+
+                            del pending[:_MEDIA_CHUNK_BYTES]
+
+                            await asyncio.wait_for(
+                                ws.send_json({
+                                    "event": "media",
+                                    "stream_sid": stream_sid,
+                                    "media": {
+                                        "payload": base64.b64encode(
+                                            chunk
+                                        ).decode("ascii")
+                                    }
+                                }),
+                                timeout=10
+                            )
+
+                finally:
+                    stopped.set()
+
+            async def wait_for_event(event, timeout):
+
+                ready_task = asyncio.create_task(event.wait())
+                stop_task = asyncio.create_task(stopped.wait())
+
+                try:
+                    await asyncio.wait(
+                        [ready_task, stop_task],
+                        timeout=timeout,
+                        return_when=asyncio.FIRST_COMPLETED
+                    )
+
+                    return (
+                        event.is_set()
+                        and not stopped.is_set()
+                    )
+
+                finally:
+                    ready_task.cancel()
+                    stop_task.cancel()
+
+                    await asyncio.gather(
+                        ready_task,
+                        stop_task,
+                        return_exceptions=True
+                    )
+
+            async with websockets.connect(
+                f"{ws_base}/events?app={stasis_app}",
+                additional_headers=headers,
+                proxy=None,
+                open_timeout=10,
+                close_timeout=2
+            ) as events:
+
+                try:
+
+                    tasks.append(asyncio.create_task(
+                        watch_ari(events)
+                    ))
+
+                    tasks.append(asyncio.create_task(
+                        exotel_to_asterisk()
+                    ))
+
+                    await ari(
+                        "POST", "channels",
+                        endpoint=endpoint,
+                        app=stasis_app,
+                        channelId=phone_id,
+                        timeout=ring_timeout
+                    )
+
+                    log.info("Ringing Beetel extension")
+
+                    if not await wait_for_event(
+                        answered, ring_timeout + 5
+                    ):
+                        log.info("Beetel call not answered")
+                        return
+
+                    log.info("Beetel call answered")
+
+                    await ari(
+                        "POST", "bridges",
+                        type="mixing,proxy_media",
+                        bridgeId=bridge_id
+                    )
+
+                    await ari(
+                        "POST",
+                        f"bridges/{bridge_id}/addChannel",
+                        channel=phone_id
+                    )
+
+                    await ari(
+                        "POST",
+                        "channels/externalMedia",
+                        app=stasis_app,
+                        channelId=media_id,
+                        external_host="INCOMING",
+                        transport="websocket",
+                        encapsulation="none",
+                        connection_type="server",
+                        format="slin",
+                        direction="both",
+                        transport_data="f(json)"
+                    )
+
+                    connection = await ari(
+                        "GET",
+                        f"channels/{media_id}/variable",
+                        variable="MEDIA_WEBSOCKET_CONNECTION_ID"
+                    )
+
+                    connection_id = connection["value"]
+
+                    media_url = (
+                        ws_base.rsplit("/ari", 1)[0]
+                        + "/media/" + connection_id
+                    )
+
+                    async with websockets.connect(
+                        media_url,
+                        subprotocols=["media"],
+                        proxy=None,
+                        open_timeout=10,
+                        close_timeout=2
+                    ) as media:
+
+                        start = json.loads(
+                            await asyncio.wait_for(
+                                media.recv(), 10
+                            )
+                        )
+
+                        if start.get("event") != "MEDIA_START":
+                            raise ValueError(
+                                "Unexpected Asterisk media event"
+                            )
+
+                        if (
+                            start.get("format") != "slin"
+                            or int(start.get(
+                                "optimal_frame_size", 0
+                            )) != 320
+                        ):
+                            raise ValueError(
+                                "Unexpected Asterisk audio format"
+                            )
+
+                        if not await wait_for_event(
+                            media_ready, 10
+                        ):
+                            return
+
+                        await ari(
+                            "POST",
+                            f"bridges/{bridge_id}/addChannel",
+                            channel=media_id
+                        )
+
+                        media_socket = media
+
+                        tasks.append(asyncio.create_task(
+                            asterisk_to_exotel()
+                        ))
+
+                        log.info(
+                            "Exotel and Beetel audio bridge connected"
+                        )
+
+                        await asyncio.wait_for(
+                            stopped.wait(), timeout=3600
+                        )
+
+                finally:
+
+                    stopped.set()
+
+                    for task in tasks:
+                        task.cancel()
+
+                    await asyncio.gather(
+                        *tasks,
+                        return_exceptions=True
+                    )
+
+                    for path in (
+                        f"channels/{media_id}",
+                        f"channels/{phone_id}",
+                        f"bridges/{bridge_id}"
+                    ):
+                        try:
+                            await client.delete(path)
+                        except Exception:
+                            pass
+
+                    log.info(
+                        "Exotel - Beetel audio bridge closed"
+                    )
+
+# ==========================================================
+# END ASTERISK AUDIO BRIDGE
+# ==========================================================
 
 
 if __name__ == "__main__":
